@@ -86,6 +86,13 @@ type ServiceNG struct {
 	mode                string
 	client              DiscoveryClient
 	startCh             chan struct{}
+	// stopReadFromMaster signals the currently running readFromMaster goroutine (if any) to exit.
+	// Replaced on every SetClient call so at most one such goroutine is ever active.
+	stopReadFromMaster chan struct{}
+	// masterOutHandler is the currently active writeToMaster subscriber, tracked so SetClient can
+	// remove exactly that handler (the bus matches by identity) instead of every subscriber on
+	// MasterOutgoingEventsTopic.
+	masterOutHandler func(e interface{})
 }
 
 // Stop stops the service.
@@ -110,8 +117,7 @@ func (s *ServiceNG) Start() error {
 		}
 		dc := pb.NewDiscoveryClient(conn)
 		go s.client.Run(dc)
-		s.writeToMaster()
-		go s.readFromMaster()
+		s.SetClient(s.client)
 	} else {
 		s.bus.Subscribe(ClientIncomingEventsTopic, s.processIn)
 	}
@@ -164,22 +170,51 @@ func (s *ServiceNG) writeToWire() {
 	})
 }
 
-func (s *ServiceNG) writeToMaster() {
-	outCh := s.client.GetOut()
-	s.bus.Subscribe(MasterOutgoingEventsTopic, func(e interface{}) {
+// SetClient (re)wires the service to the given master-facing client, replacing any previously
+// active one. Safe to call more than once - e.g. to recover the slave-to-master link after a
+// transient error without restarting the whole discovery process, which would otherwise drop
+// every in-flight game on this VCP over what is often just a momentary network blip.
+func (s *ServiceNG) SetClient(client DiscoveryClient) {
+	s.mux.Lock()
+	defer s.mux.Unlock()
+	if s.stopReadFromMaster != nil {
+		close(s.stopReadFromMaster)
+	}
+	// Drop only the previous writeToMaster subscription: left alive, it would keep trying to write
+	// events into the replaced client's Out channel, which nothing drains anymore once its
+	// Run/streamOut goroutine has exited. Unsubscribe (matched by handler identity), not Close -
+	// Close would remove every subscriber on this topic, including any unrelated ones.
+	if s.masterOutHandler != nil {
+		s.bus.Unsubscribe(MasterOutgoingEventsTopic, s.masterOutHandler)
+	}
+	s.client = client
+	s.stopReadFromMaster = make(chan struct{})
+	s.writeToMaster(client)
+	go s.readFromMaster(client, s.stopReadFromMaster)
+}
+
+func (s *ServiceNG) writeToMaster(client DiscoveryClient) {
+	outCh := client.GetOut()
+	handler := func(e interface{}) {
 		ev := e.(*pb.Event)
 		s.logger.Debugf("Sending event %s to master", ev.Name)
 		outCh <- ev
 		s.logger.Debugf("Sent event %s to master", ev.Name)
-	})
+	}
+	s.masterOutHandler = handler
+	s.bus.Subscribe(MasterOutgoingEventsTopic, handler)
 }
 
-func (s *ServiceNG) readFromMaster() {
-	inCh := s.client.GetIn()
+func (s *ServiceNG) readFromMaster(client DiscoveryClient, stop chan struct{}) {
+	inCh := client.GetIn()
 	for {
-		event := <-inCh
-		s.logger.Debugf("Event from Master: %s\n", event.Name)
-		s.bus.Publish(ClientOutgoingEventsTopic, event)
+		select {
+		case <-stop:
+			return
+		case event := <-inCh:
+			s.logger.Debugf("Event from Master: %s\n", event.Name)
+			s.bus.Publish(ClientOutgoingEventsTopic, event)
+		}
 	}
 }
 

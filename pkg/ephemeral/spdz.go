@@ -319,7 +319,16 @@ func (s *SPDZEngine) startMPC(ctx *CtxConfig) {
 	s.logger.Infow("Starting Player-Online.x", GameID, ctx.Act.GameID, "command", command)
 	go func() {
 		stdout, stderr, err := s.cmder.CallCMD(ctx.Context, command, s.baseDir)
-		if err != nil {
+		if err != nil && ctx.Context.Err() != nil {
+			// The activation's context is already cancelled - e.g. because the game already
+			// finished (successfully or not) and is being torn down - so Player-Online.x was
+			// killed as routine cleanup, not because of a genuine failure. Reporting it as an
+			// error here would be misleading, and worse: ctx.ErrCh is a small, fixed-capacity
+			// channel shared by every game this pod handles; nothing reads it anymore once this
+			// game's own request handler has already returned, so a late write here lingers in
+			// the buffer and can be misread as belonging to the *next* game instead.
+			s.logger.Debugw("MPC process terminated after context cancellation", GameID, ctx.Act.GameID, "StdErr", string(stderr), "StdOut", string(stdout), "error", err)
+		} else if err != nil {
 			s.logger.Errorw("Error while executing the user code", GameID, ctx.Act.GameID, "StdErr", string(stderr), "StdOut", string(stdout), "error", err)
 			err := fmt.Errorf("error while executing the user code: %v", err)
 			ctx.ErrCh <- err

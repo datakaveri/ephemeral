@@ -14,6 +14,7 @@ import (
 	"go.uber.org/zap"
 	"net"
 	"sync"
+	"time"
 )
 
 var _ = Describe("Carrier", func() {
@@ -163,6 +164,34 @@ var _ = Describe("Carrier", func() {
 			anyConverter := &PlaintextConverter{}
 			_, err := carrier.Read(anyConverter, false)
 			Expect(err).To(HaveOccurred())
+		})
+		It("does not race or panic when Close runs concurrently with an in-flight Read", func() {
+			// Reproduces the production scenario where SPDZEngine.Activate() cancels and closes
+			// the carrier (e.g. because Discovery closed the game's gRPC stream) while
+			// feedAndRead's own Read() call is still blocked waiting for the MPC engine's
+			// response on the same carrier.
+			packer := FakePacker{}
+			carrier := Carrier{
+				Dialer: dialer,
+				Packer: &packer,
+				Logger: zap.NewNop().Sugar(),
+			}
+			go server.Read(connectionOutput)
+			Expect(carrier.Connect(ctx, playerID, "", "")).NotTo(HaveOccurred())
+
+			var readErr error
+			done := make(chan struct{})
+			go func() {
+				anyConverter := &PlaintextConverter{}
+				_, readErr = carrier.Read(anyConverter, false)
+				close(done)
+			}()
+			// Bias towards Read() having already snapshotted the connection and being blocked on
+			// it, matching the ordering observed in production.
+			time.Sleep(10 * time.Millisecond)
+			Expect(carrier.Close()).NotTo(HaveOccurred())
+			<-done
+			Expect(readErr).To(HaveOccurred())
 		})
 		It("returns an error when unmarshalling the response fails", func() {
 			serverResponse := []byte{byte(1)}

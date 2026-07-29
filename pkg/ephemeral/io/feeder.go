@@ -152,8 +152,13 @@ func (f *AmphoraFeeder) feedAndRead(params []string, feedPort string, ctx *CtxCo
 	default:
 		return nil, fmt.Errorf("no output config is given, either %s, %s or %s must be defined", PlainText, SecretShare, AmphoraSecret)
 	}
+	// Closing the carrier here is intentionally left to the caller: SPDZEngine.Activate() already
+	// guarantees exactly one Close() via its own deferred call once the whole activation finishes.
+	// A second, independent Close() here raced that one whenever the activation was cancelled
+	// (e.g. Discovery closing the game's gRPC stream) while this feed was still in flight - the
+	// resulting concurrent Close() surfaced as a misleading "empty result from socket" error
+	// instead of the actual cancellation.
 	err := f.carrier.Connect(ctx.Context, ctx.Spdz.PlayerID, "localhost", feedPort)
-	defer f.carrier.Close()
 	if err != nil {
 		return nil, err
 	}

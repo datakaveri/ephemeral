@@ -16,6 +16,7 @@ import (
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/metadata"
+	"sync"
 )
 
 // TransportClientConfig preserves config params of the client.
@@ -85,6 +86,11 @@ type Client struct {
 	conf   *TransportClientConfig
 	stream pb.Discovery_EventsClient
 	conn   TransportConn
+	// stopOnce guards the actual teardown in Stop(), which Run() can invoke concurrently from
+	// both its ctx.Done() watcher and streamIn()'s own deferred call - without this, the second
+	// caller closes an already-closing stream/connection and surfaces a misleading
+	// "grpc: the client connection is closing" error.
+	stopOnce sync.Once
 }
 
 // GetIn returns In channel of the client.
@@ -140,14 +146,19 @@ func (c *Client) Run(client pb.DiscoveryClient) {
 	go c.streamOut()
 }
 
-// Stop closes the underlying gRPC stream and its TCP connection.
+// Stop closes the underlying gRPC stream and its TCP connection. It is safe to call multiple
+// times, and from multiple goroutines, concurrently - only the first call performs the teardown.
 func (c *Client) Stop() error {
-	c.conf.Logger.Debug("Stopping client connection")
-	err := c.stream.CloseSend()
-	if err != nil {
-		return err
-	}
-	return c.conn.Close()
+	var err error
+	c.stopOnce.Do(func() {
+		c.conf.Logger.Debug("Stopping client connection")
+		err = c.stream.CloseSend()
+		if err != nil {
+			return
+		}
+		err = c.conn.Close()
+	})
+	return err
 }
 
 // streamOut forwards events from Out channel to the server.

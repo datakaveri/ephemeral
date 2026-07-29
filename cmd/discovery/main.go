@@ -21,6 +21,7 @@ import (
 	"github.com/carbynestack/ephemeral/pkg/utils"
 	mb "github.com/vardius/message-bus"
 	"go.uber.org/zap"
+	"google.golang.org/grpc"
 	"time"
 )
 
@@ -77,7 +78,7 @@ func main() {
 	if err != nil {
 		panic(err)
 	}
-	go RunDeletion(doneCh, errCh, logger, s)
+	go RunDeletion(doneCh, errCh, logger, s, upstreamConfig)
 	if err = s.Start(); err != nil {
 		errCh <- err
 	}
@@ -130,15 +131,52 @@ func NewTransportServer(logger *zap.SugaredLogger, port string) *server.Transpor
 	return server.NewTransportServer(grpcServerConf)
 }
 
-// RunDeletion removes the Networks depending on the scale down of the Knative services.
-func RunDeletion(doneCh chan string, errCh chan error, logger *zap.SugaredLogger, s *discovery.ServiceNG) {
+const (
+	reconnectInitialBackoff = time.Second
+	reconnectMaxBackoff     = 30 * time.Second
+)
+
+// RunDeletion removes the Networks depending on the scale down of the Knative services, and
+// recovers the slave's connection to the master discovery service whenever it drops.
+//
+// errCh only ever receives from the slave-to-master client (see NewClient); a transient error
+// there - a momentary network blip, the master briefly restarting - used to panic and crash this
+// entire process, which drops every in-flight game on this VCP even though only the cross-VCP
+// link is affected. Reconnect with backoff instead.
+func RunDeletion(doneCh chan string, errCh chan error, logger *zap.SugaredLogger, s *discovery.ServiceNG, upstreamConfig *types.DiscoveryClientTypedConfig) {
 	for {
 		select {
 		case name := <-doneCh:
 			logger.Debugf("Deleting the network %s from our bookkeeping\n", name)
 			s.DeleteCallback(name)
 		case err := <-errCh:
-			panic(err)
+			logger.Errorw("Lost connection to the master discovery service, reconnecting", "error", err)
+			reconnectToMaster(errCh, logger, s, upstreamConfig)
+		}
+	}
+}
+
+// reconnectToMaster blocks, retrying with capped exponential backoff, until a fresh connection to
+// the master discovery service has been established and wired into s.
+func reconnectToMaster(errCh chan error, logger *zap.SugaredLogger, s *discovery.ServiceNG, upstreamConfig *types.DiscoveryClientTypedConfig) {
+	backoff := reconnectInitialBackoff
+	for {
+		client, _, err := NewClient(upstreamConfig, logger, errCh)
+		if err == nil {
+			var conn *grpc.ClientConn
+			conn, err = client.Connect()
+			if err == nil {
+				dc := pb.NewDiscoveryClient(conn)
+				go client.Run(dc)
+				s.SetClient(client)
+				logger.Info("Reconnected to the master discovery service")
+				return
+			}
+		}
+		logger.Errorw("Reconnecting to the master discovery service failed, retrying", "error", err, "retryIn", backoff)
+		time.Sleep(backoff)
+		if backoff *= 2; backoff > reconnectMaxBackoff {
+			backoff = reconnectMaxBackoff
 		}
 	}
 }

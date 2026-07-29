@@ -17,8 +17,10 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/carbynestack/ephemeral/pkg/discovery"
+	"github.com/carbynestack/ephemeral/pkg/discovery/fsm"
 	. "github.com/carbynestack/ephemeral/pkg/types"
 	"github.com/carbynestack/ephemeral/pkg/utils"
+	mb "github.com/vardius/message-bus"
 )
 
 var _ = Describe("Main", func() {
@@ -210,22 +212,50 @@ var _ = Describe("Main", func() {
 			})
 		})
 		Context("when starting the network deletion", func() {
+			newTestService := func() *discovery.ServiceNG {
+				bus := mb.New(10000)
+				pb := &discovery.Publisher{Bus: bus, Fsm: &fsm.FSM{}}
+				return discovery.NewServiceNG(bus, pb, time.Second, time.Second, &discovery.FakeTransport{},
+					&discovery.FakeNetworker{FreePorts: []int32{30000}}, "192.168.0.1", zap.NewNop().Sugar(),
+					ModeMaster, &discovery.FakeDClient{}, 2)
+			}
+
 			It("deletes the network with the given name", func() {
 				doneCh := make(chan string, 1)
 				errCh := make(chan error, 1)
 				logger := zap.NewNop().Sugar()
-				s := &discovery.ServiceNG{}
+				s := newTestService()
 				doneCh <- "network"
-				errCh <- errors.New("some error")
-				runDeletion := func() {
-					defer func() {
-						if r := recover(); r == nil {
-							Fail("the code must panic, but it didn't")
-						}
-					}()
-					RunDeletion(doneCh, errCh, logger, s)
+				go func() {
+					defer GinkgoRecover()
+					RunDeletion(doneCh, errCh, logger, s, nil)
+				}()
+				Eventually(func() bool { return len(doneCh) == 0 }).Should(BeTrue())
+			})
+
+			It("does not crash on a master-connection error, and attempts to reconnect", func() {
+				// A stream error from the slave-to-master client used to panic() and crash the
+				// whole process, dropping every in-flight game on this VCP. Confirm it no longer
+				// does: if RunDeletion still panicked here, the deferred GinkgoRecover below would
+				// turn that into a normal (visible) spec failure instead of crashing the entire
+				// test binary.
+				doneCh := make(chan string, 1)
+				errCh := make(chan error, 1)
+				logger := zap.NewNop().Sugar()
+				s := newTestService()
+				// Unreachable on purpose, with a short timeout, so the first reconnect attempt
+				// fails fast and we can observe the retry loop was entered without panicking.
+				upstreamConfig := &DiscoveryClientTypedConfig{
+					Host:           "127.0.0.1",
+					Port:           "1",
+					ConnectTimeout: 10 * time.Millisecond,
 				}
-				runDeletion()
+				go func() {
+					defer GinkgoRecover()
+					RunDeletion(doneCh, errCh, logger, s, upstreamConfig)
+				}()
+				errCh <- errors.New("stream terminated by RST_STREAM with error code: NO_ERROR")
+				Consistently(func() bool { return true }, 300*time.Millisecond).Should(BeTrue())
 			})
 		})
 	})

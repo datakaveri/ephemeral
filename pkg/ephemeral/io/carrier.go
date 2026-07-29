@@ -85,7 +85,7 @@ func (c *Carrier) Connect(ctx context.Context, playerID int32, host string, port
 //   - Careful: The other header parts are not part of this communication, they are only used when reading tuple files
 //   - length of the prime as 4-byte number little-endian (e.g. 16),
 //   - prime in big-endian (e.g. 170141183460469231731687303715885907969)
-func (c Carrier) readPrime() error {
+func (c *Carrier) readPrime() error {
 	const size = 4
 	readBytes := make([]byte, size)
 	_, err := io.LimitReader(c.Conn, size).Read(readBytes)
@@ -105,9 +105,9 @@ func (c Carrier) readPrime() error {
 
 // Close closes the underlying TCP connection.
 func (c *Carrier) Close() error {
-	c.Logger.Debugw("Closing connection", connectionInfo, c.connection)
 	c.mux.Lock()
 	defer c.mux.Unlock()
+	c.Logger.Debugw("Closing connection", connectionInfo, c.connection)
 	var err error
 	if c.connection != nil {
 		err = c.Conn.Close()
@@ -129,12 +129,29 @@ func (c *Carrier) Send(secret []amphora.SecretShare) error {
 	if err != nil {
 		return err
 	}
-	_, err = c.Conn.Write(input)
+	conn, connInfo, err := c.activeConn()
 	if err != nil {
 		return err
 	}
-	c.Logger.Debugw("Secret data written to socket", connectionInfo, c.connection)
+	_, err = conn.Write(input)
+	if err != nil {
+		return err
+	}
+	c.Logger.Debugw("Secret data written to socket", connectionInfo, connInfo)
 	return nil
+}
+
+// activeConn returns the current connection and its info, guarding the field access against a
+// concurrent Close() (e.g. from the enclosing Activate() call being cancelled while a Send/Read
+// is still in flight on this carrier). The actual, potentially blocking, I/O must happen outside
+// the lock so that a concurrent Close() can still run and unblock it.
+func (c *Carrier) activeConn() (net.Conn, *ConnectionInfo, error) {
+	c.mux.Lock()
+	defer c.mux.Unlock()
+	if c.Conn == nil {
+		return nil, nil, errors.New("carrier connection is closed")
+	}
+	return c.Conn, c.connection, nil
 }
 
 // Returns a new Slice with the header appended
@@ -150,10 +167,14 @@ func (c *Carrier) buildHeader(playerID int32) []byte {
 
 // Read reads the response from the TCP connection and unmarshals it.
 func (c *Carrier) Read(conv ResponseConverter, bulkObjects bool) (*Result, error) {
+	conn, connInfo, err := c.activeConn()
+	if err != nil {
+		return nil, err
+	}
 	resp := []byte{}
-	resp, err := ioutil.ReadAll(c.Conn)
+	resp, err = ioutil.ReadAll(conn)
 	if len(resp) == 0 {
-		c.Logger.Errorw("Carrier read closed with empty response", connectionInfo, c.connection)
+		c.Logger.Errorw("Carrier read closed with empty response", connectionInfo, connInfo)
 		return nil, errors.New("empty result from socket")
 	}
 	if err != nil {
